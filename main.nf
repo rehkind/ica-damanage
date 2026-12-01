@@ -2,7 +2,7 @@ nextflow.enable.dsl = 2
 
 /*
  * Collect small, review-relevant result files from an ICA analysis without
- * staging BAM/CRAM files. The directory structure below the source folder is
+ * passing BAM/CRAM files to copy tasks. The directory structure below each source folder is
  * retained in the delivery tree.
  */
 
@@ -23,6 +23,7 @@ def safePathPart(value, name) {
 }
 
 params.input_dir = ''
+params.germline_input_dir = ''
 params.outdir    = 'out'
 params.delivery_root = 'production'
 params.category  = 'wgs'
@@ -51,29 +52,70 @@ def isSelectedResult(String relativePath) {
     return filename ==~ /.*\.(json|vcf|tsv|csv)(\.gz)?$/
 }
 
+def germlinePath(String relative) {
+    def slash = relative.lastIndexOf('/')
+    def basename = relative.substring(slash + 1)
+    def dot = basename.lastIndexOf('.')
+    if (dot > 0 && basename.toLowerCase().endsWith('.gz')) {
+        def innerDot = basename.lastIndexOf('.', dot - 1)
+        if (innerDot > 0) dot = innerDot
+    }
+    if (dot <= 0) dot = basename.length()
+    return relative.substring(0, slash + 1) + basename.substring(0, dot) +
+        '_germline' + basename.substring(dot)
+}
+
+def shellQuote(String value) {
+    return "'" + value.replace("'", "'\"'\"'") + "'"
+}
+
+def selectResults(String inputText, String paramName, String origin) {
+    def root = file(inputText, checkIfExists: true).toAbsolutePath().normalize()
+    if (!root.isDirectory()) {
+        error "--${paramName} must point to a directory: ${inputText}"
+    }
+    log.info "[ica-wgs-delivery] Scanning ${origin}: ${root}"
+    Channel.fromPath("${inputText}/**/*", type: 'file', hidden: false,
+                     followLinks: true, checkIfExists: false)
+        .map { source ->
+            def relative = root.relativize(source.toAbsolutePath().normalize()).toString().replace('\\', '/')
+            tuple(relative, source)
+        }
+        .filter { relative, source -> isSelectedResult(relative) }
+        .map { relative, source ->
+            def target = origin == 'germline' ? germlinePath(relative) : relative
+            def size = source.size()
+            log.info "[ica-wgs-delivery] SELECT ${origin}: ${relative} -> ${target} (${size} bytes)"
+            tuple(relative, target, size, source)
+        }
+        .ifEmpty { error "No delivery files found below --${paramName}: ${inputText}" }
+}
+
 process COPY_SELECTED_FILE {
     container 'public.ecr.aws/lts/ubuntu:22.04'
 
-    tag "${relative_path}"
+    tag "${target_path}"
 
     publishDir {
-        def parent = relative_path.contains('/')
-            ? relative_path.substring(0, relative_path.lastIndexOf('/'))
+        def parent = target_path.contains('/')
+            ? target_path.substring(0, target_path.lastIndexOf('/'))
             : ''
         "${params.outdir}/${params.delivery_root}/${params.category}/${params.run_name}${parent ? '/' + parent : ''}"
     }, mode: 'copy', overwrite: false, saveAs: { filename -> filename.tokenize('/')[-1] }
 
     input:
-    tuple val(relative_path), val(source_size), path(source_file)
+    tuple val(relative_path), val(target_path), val(source_size), path(source_file)
 
     output:
-    tuple val(relative_path), val(source_size), path('selected/*'), emit: copied
+    tuple val(relative_path), val(target_path), val(source_size), path('selected/*'), emit: copied
 
     script:
+    def sourceArg = shellQuote(source_file.toString())
+    def targetArg = shellQuote("selected/${target_path.tokenize('/')[-1]}")
     """
     echo '[ica-wgs-delivery] COPY task started'
     mkdir -p selected
-    cp -L -- "${source_file}" selected/
+    cp -L -- ${sourceArg} ${targetArg}
     echo '[ica-wgs-delivery] COPY task completed'
     """
 }
@@ -95,11 +137,12 @@ process WRITE_MANIFEST {
     script:
     def fileCount = copied_files.size()
     def rows = copied_files
-        .sort { a, b -> a[0] <=> b[0] }
+        .sort { a, b -> a[1] <=> b[1] }
         .collect { row ->
             def relative = row[0]
-            def size = row[1]
-            "${relative}\t${params.delivery_root}/${params.category}/${params.run_name}/${relative}\t${size}"
+            def target = row[1]
+            def size = row[2]
+            "${relative}\t${params.delivery_root}/${params.category}/${params.run_name}/${target}\t${size}"
         }
         .join('\n')
 
@@ -118,44 +161,30 @@ workflow {
     params.category = safePathPart(params.category, 'category')
     params.run_name = safePathPart(params.run_name, 'run_name')
 
-    def inputRoot = file(inputText, checkIfExists: true).toAbsolutePath().normalize()
-    if (!inputRoot.isDirectory()) {
-        error "--input_dir must point to a directory: ${inputText}"
-    }
-
     log.info "[ica-wgs-delivery] START"
-    log.info "[ica-wgs-delivery] input_dir=${inputRoot}"
     log.info "[ica-wgs-delivery] run_name=${params.run_name}"
     log.info "[ica-wgs-delivery] delivery_root=${params.delivery_root}"
     log.info "[ica-wgs-delivery] category=${params.category}"
     log.info "[ica-wgs-delivery] outdir=${params.outdir}"
     log.info "[ica-wgs-delivery] target=${params.outdir}/${params.delivery_root}/${params.category}/${params.run_name}"
-    log.info "[ica-wgs-delivery] Scanning input directory"
+    def germlineText = params.germline_input_dir?.toString()?.trim()
+    def selected = selectResults(inputText, 'input_dir', 'somatic')
+    if (germlineText) {
+        selected = selected.mix(selectResults(germlineText, 'germline_input_dir', 'germline'))
+    }
 
-    selected = Channel
-        // Enumerating a path does not stage it. Only files surviving the
-        // filter below are passed to COPY_SELECTED_FILE and transferred.
-        .fromPath("${inputText}/**/*",
-                  type: 'file', hidden: false, followLinks: true, checkIfExists: false)
-        .map { source ->
-            def absolute = source.toAbsolutePath().normalize()
-            def relative = inputRoot.relativize(absolute).toString().replace('\\', '/')
-            tuple(relative, source)
+    // Validate all destination paths before submitting any copy task.
+    checked = selected.collect(flat: false).flatMap { entries ->
+        def seen = ['delivery_manifest.tsv'] as Set
+        entries.each { entry ->
+            if (!seen.add(entry[1])) error "Duplicate delivery path: ${entry[1]}"
         }
-        .filter { relative, source -> isSelectedResult(relative) }
-        .map { relative, source ->
-            def size = source.size()
-            log.info "[ica-wgs-delivery] SELECT ${relative} (${size} bytes)"
-            tuple(relative, size, source)
-        }
-        .ifEmpty {
-            error "No delivery files found below: ${inputText}"
-        }
-
-    COPY_SELECTED_FILE(selected)
-    copied_for_manifest = COPY_SELECTED_FILE.out.copied.map { rel, size, copied ->
-        log.info "[ica-wgs-delivery] COPIED ${rel} (${size} bytes)"
-        tuple(rel, size)
+        entries
+    }
+    COPY_SELECTED_FILE(checked)
+    copied_for_manifest = COPY_SELECTED_FILE.out.copied.map { rel, target, size, copied ->
+        log.info "[ica-wgs-delivery] COPIED ${rel} -> ${target} (${size} bytes)"
+        tuple(rel, target, size)
     }
     // Preserve each [relative_path, size] tuple. Nextflow collect() flattens
     // list-like values by default, which would mix paths and Long values.

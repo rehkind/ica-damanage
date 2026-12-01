@@ -3,9 +3,20 @@
     {
       "id": "input_dir",
       "type": "data",
-      "label": "WGS-Ergebnisordner",
+      "label": "Somatischer Ergebnisordner",
       "helpText": "ICA-Ordner mit den Ergebnissen eines abgeschlossenen WGS-Laufs.",
       "minValues": 1,
+      "maxValues": 1,
+      "dataFilter": {
+        "dataType": "directory"
+      }
+    },
+    {
+      "id": "germline_input_dir",
+      "type": "data",
+      "label": "Germline-Ergebnisordner (optional)",
+      "helpText": "ICA-Ordner mit den Germline-Ergebnissen. Ohne Auswahl werden nur somatische Ergebnisse exportiert.",
+      "minValues": 0,
       "maxValues": 1,
       "dataFilter": {
         "dataType": "directory"

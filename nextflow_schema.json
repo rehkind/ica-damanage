@@ -17,7 +17,14 @@
           "type": "string",
           "format": "directory-path",
           "exists": true,
-          "description": "ICA folder containing the output of one completed DRAGEN WGS analysis.",
+          "description": "ICA folder containing the somatic DRAGEN analysis output.",
+          "fa_icon": "fas fa-folder-open"
+        },
+        "germline_input_dir": {
+          "type": "string",
+          "format": "directory-path",
+          "exists": true,
+          "description": "Optional ICA folder containing the germline DRAGEN analysis output.",
           "fa_icon": "fas fa-folder-open"
         },
         "run_name": {
